@@ -81,7 +81,7 @@ async function main() {
     let loginPageLoaded = false;
     for (let attempt = 0; attempt < 2 && !loginPageLoaded; attempt++) {
       try {
-        await page.goto('https://www.udemy.com/join/passwordless-auth', { waitUntil: 'domcontentloaded' });
+        await page.goto('https://www.udemy.com/join/login-popup/', { waitUntil: 'domcontentloaded' });
         loginPageLoaded = true;
       } catch (err) {
         if (err.message.includes('frame was detached')) {
@@ -93,9 +93,9 @@ async function main() {
       }
     }
 
-    // Check if email is configured
-    if (!process.env.UDEMY_EMAIL) {
-      console.error('UDEMY_EMAIL not found in .env file. Please configure your credentials.');
+    // Check if credentials are configured
+    if (!process.env.UDEMY_EMAIL || !process.env.UDEMY_PASSWORD) {
+      console.error('UDEMY_EMAIL and/or UDEMY_PASSWORD not found in .env file. Please configure your credentials.');
       process.exit(1);
     }
 
@@ -104,9 +104,64 @@ async function main() {
     // Wait a few seconds before filling the email input
     await new Promise(resolve => setTimeout(resolve, 3000));
 
-    // Fill in the email input
-    await page.waitForSelector('input[name="email"]');
-    await page.type('input[name="email"]', process.env.UDEMY_EMAIL, { delay: 100 });
+    const emailSelector = 'input[name="email"]';
+    await page.waitForSelector(emailSelector, { visible: true });
+
+    // Ensure the field is empty before typing
+    await page.click(emailSelector, { clickCount: 3 });
+    await page.type(emailSelector, process.env.UDEMY_EMAIL, { delay: 100 });
+
+    // Submit email to advance to the password step (Udemy may split the flow in two steps)
+    const submitButtonSelector = 'form[action*="/join/login-popup/"] button[type="submit"]';
+    await page.waitForSelector(submitButtonSelector, { visible: true });
+    await page.click(submitButtonSelector);
+
+    // Wait for either the password input or the one-time code view to appear
+    await page.waitForFunction(() => {
+      return document.querySelector('input[name="password"]') ||
+        document.querySelector('input[name="code"]') ||
+        document.querySelector('input[name="otp"]');
+    }, { timeout: 15000 });
+
+    // If the page defaulted to the code-based flow, switch back to password login
+    let passwordInput = await page.$('input[name="password"]');
+    if (!passwordInput) {
+      const toggleSelectors = [
+        '[data-purpose="toggle-password"]',
+        '[data-purpose="toggle-to-password"]'
+      ];
+      let toggleHandle = null;
+      for (const selector of toggleSelectors) {
+        toggleHandle = await page.$(selector);
+        if (toggleHandle) {
+          break;
+        }
+      }
+
+      if (!toggleHandle) {
+        // Try locating by button text as a fallback
+        const [buttonByText] = await page.$x("//button[contains(., 'Use password instead')] | //a[contains(., 'Use password instead')]");
+        if (buttonByText) {
+          toggleHandle = buttonByText;
+        }
+      }
+
+      if (toggleHandle) {
+        await toggleHandle.click();
+        await page.waitForSelector('input[name="password"]', { visible: true, timeout: 15000 });
+      } else {
+        throw new Error('Could not find an option to switch to password login.');
+      }
+
+      passwordInput = await page.$('input[name="password"]');
+    }
+
+    if (!passwordInput) {
+      throw new Error('Password input not found after submitting the email address.');
+    }
+
+    await passwordInput.click({ clickCount: 3 });
+    await passwordInput.type(process.env.UDEMY_PASSWORD, { delay: 100 });
 
     // Close the cookie bar if it exists
     try {
@@ -123,28 +178,18 @@ async function main() {
       console.log('Cookie bar not found or could not be closed');
     }
 
-    // Submit the login form
-    await page.$eval('[data-purpose="code-generation-form"] [type="submit"]', element => element.click());
-    console.log('Email submitted, waiting for verification code...');
+    // Submit the login form and wait for navigation
+    const loginButtonSelector = 'form[action*="/join/login-popup/"] button[type="submit"]';
+    await page.waitForSelector(loginButtonSelector, { visible: true });
+    await Promise.all([
+      page.click(loginButtonSelector),
+      page.waitForNavigation({ waitUntil: 'networkidle2', timeout: 120000 })
+    ]);
 
-    // Ask user for verification code in terminal
-    console.log('You have 5 minutes to enter the verification code before the program times out.');
-    const verificationCode = await new Promise((resolve) => {
-      rl.question('Please enter the 6-digit verification code from your email: ', (code) => {
-        resolve(code.trim());
-      });
-    });
+    console.log('Login submitted, waiting for Udemy dashboard...');
 
-    // Fill in the verification code
-    await page.waitForSelector('[data-purpose="otp-text-area"] input', { timeout: 60000 });
-    await page.type('[data-purpose="otp-text-area"] input', verificationCode, { delay: 100 });
-
-    // Submit the verification form
-    await page.$eval('[data-purpose="otp-verification-form"] [type="submit"]', element => element.click());
-    console.log('Verification submitted, completing login...');
-
-    // Wait for redirect after successful login with a longer timeout
-    await new Promise(resolve => setTimeout(resolve, 5000));
+    // Wait briefly to ensure session is established
+    await new Promise(resolve => setTimeout(resolve, 3000));
     console.log('Login successful!');
 
     // Navigate to course page
